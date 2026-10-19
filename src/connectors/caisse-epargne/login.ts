@@ -231,9 +231,13 @@ export async function login(
   // events and otherwise makes every form click time out.
   await dismissCookieBanner(page);
 
-  // Enter user identifier
-  const identifierInput = await page.$(SELECTORS.identifierInput);
-  if (!identifierInput) {
+  // Declining cookies reloads the login page: wait for the form to render
+  // again instead of grabbing the field mid-reload
+  await page.waitForLoadState("load").catch(() => {});
+  const identifierInput = page.locator(SELECTORS.identifierInput).first();
+  try {
+    await identifierInput.waitFor({ state: "visible", timeout: 30000 });
+  } catch {
     throw new Error("Could not find identifier input field");
   }
   await identifierInput.click();
