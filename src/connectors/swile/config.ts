@@ -4,9 +4,8 @@
  * Swile (formerly Lunchr) is a meal-voucher card. The web app at
  * app.swile.co talks to a set of REST APIs:
  *
- *   - directory.swile.co    → OAuth (password grant + email MFA)
- *   - customer-api.swile.co → user profile & wallet balances
- *   - banking-api.swile.co  → payments history
+ *   - directory.swile.co        → OAuth (password grant + email MFA)
+ *   - employee-bff-api.swile.co → wallet balances & operations history
  *
  * Authentication flow (no browser needed):
  *   1. POST /oauth/token {client_id, grant_type: "password", username, password}
@@ -22,11 +21,10 @@
  */
 
 export const OAUTH_TOKEN_URL = "https://directory.swile.co/oauth/token";
-// Wallet balances: employee BFF (bearer-authed, returns every wallet).
-// Transactions: banking-api payments_history.
-// (customer-api.swile.co, used by older woob-style integrations, is dead.)
+// Wallet balances and operations: employee BFF (bearer-authed).
+// (customer-api.swile.co, used by older woob-style integrations, and
+// banking-api payments_history, dropped in Oct 2026, are dead.)
 export const BFF_API = "https://employee-bff-api.swile.co";
-export const BANKING_API = "https://banking-api.swile.co";
 
 export const CLIENT_ID =
   "533bf5c8dbd05ef18fd01e2bbbab3d7f69e3511dd08402862b5de63b9a238923";
@@ -41,11 +39,11 @@ export const BASE_HEADERS: Record<string, string> = {
 
 export const ENDPOINTS = {
   getWallets: `${BFF_API}/api/wallets/get-wallets`,
-  paymentsHistory: `${BANKING_API}/api/v0/payments_history`,
+  walletOperations: `${BFF_API}/api/operations/list-wallet-operations`,
 };
 
-/** Page size for payments_history pagination */
-export const HISTORY_PAGE_SIZE = 50;
+/** Page size for list-wallet-operations pagination (API max: 100) */
+export const HISTORY_PAGE_SIZE = 100;
 
 /** Safety cap on pagination loops */
 export const MAX_PAGES = 400;

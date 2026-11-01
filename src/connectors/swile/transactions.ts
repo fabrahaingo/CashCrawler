@@ -1,35 +1,64 @@
 /**
  * Transaction extraction for Swile
  *
- * GET banking-api.swile.co/api/v0/payments_history with cursor pagination:
- * pass `before=<ISO datetime>` and page backwards from tomorrow until an
- * empty page. The API excludes the exact datetime passed, so the oldest
- * transaction's executed_at is the next cursor (faster than page= offsets).
+ * GET employee-bff-api.swile.co/api/operations/list-wallet-operations
+ * (the endpoint behind the web app's wallet history) with cursor
+ * pagination: `wallet_id`, `per` (max 100) and `before=<ISO datetime>`;
+ * each page returns `hasMore` and the next `nextCursor`.
  *
- * This endpoint is the meal-voucher wallet ledger: `amount.value` is the
- * signed voucher movement (negative = spend, positive = credit), so no
- * per-detail reconstruction is needed.
+ * Amounts are in cents. An operation can be split across wallets (meal
+ * vouchers + card top-up), so the meal-voucher amount is the sum of its
+ * transactions on that wallet.
  *
- * Types observed:
- *   PAYMENT             → card payment at a merchant     (negative)
- *   MEAL_VOUCHER_CREDIT → employer top-up / refund       (positive)
- *   MEAL_VOUCHER_RENEWAL / _EXPIRATION → yearly rollover  (either sign)
+ * Operation types observed:
+ *   Operations::Merchant → card payment at a merchant      (negative)
+ *   Operations::Emission → employer top-up                 (positive)
  *
- * Declined payments (declined_at set) are skipped.
+ * Transaction statuses: CAPTURED / VALIDATED are settled; AUTHORIZED is a
+ * provisional "bank imprint" (restaurants pre-authorise a round amount,
+ * then capture the real one), written as pending; declined, cancelled
+ * or failed operations are skipped.
+ *
+ * Labels stay stable across API changes: when the existing CSV already
+ * holds a settled row for the same date and amount, that row is reused
+ * verbatim (title, type, id), so the storage merge sees no new row and
+ * the finance app's (date, label, amount) dedup sees no new transaction.
+ * (The former banking-api payments_history endpoint, dropped in Oct 2026,
+ * used other labels and ids: "Carrefour City" is now "Carrefour".)
  */
 
+import fs from "fs";
 import { ENDPOINTS, HISTORY_PAGE_SIZE, MAX_PAGES } from "./config";
 import { apiHeaders } from "./auth";
+import { fetchWallets } from "./balances";
+import { getLatestTransactionsFile } from "../../lib/storage";
+import { BANK_IDS } from "../../lib/types";
 
-interface Payment {
-  transaction_number?: string;
+const ACCOUNT_NAME = "Meal vouchers";
+
+interface Money {
+  value?: number;
+}
+
+interface OperationTransaction {
+  status?: string;
+  wallet?: { uuid?: string } | null;
+  amount?: Money;
+}
+
+interface Operation {
+  id?: string;
+  type?: string;
   name?: string | null;
-  type?: string | null;
-  executed_at?: string;
-  created_at?: string;
-  declined_at?: string | null;
-  amount?: { value?: number };
-  refunding_transaction?: Payment;
+  date?: string;
+  amount?: Money;
+  transactions?: OperationTransaction[];
+}
+
+interface OperationsPage {
+  hasMore?: boolean;
+  nextCursor?: string | null;
+  items?: Operation[];
 }
 
 export interface SwileTransaction {
@@ -37,6 +66,7 @@ export interface SwileTransaction {
   amount: number; // signed: negative = spend, positive = credit
   title: string;
   type: string;
+  status: "settled" | "pending";
   transactionId: string;
 }
 
@@ -49,87 +79,125 @@ export const CSV_HEADER = [
   "transaction_id",
 ].join(";");
 
-function toCsvLine(t: SwileTransaction): string {
-  const d = new Date(t.date);
-  const dateStr = `${String(d.getDate()).padStart(2, "0")}/${String(
+/** DD/MM/YYYY in local time */
+function csvDate(iso: string): string {
+  const d = new Date(iso);
+  return `${String(d.getDate()).padStart(2, "0")}/${String(
     d.getMonth() + 1
   ).padStart(2, "0")}/${d.getFullYear()}`;
+}
+
+function toCsvLine(t: SwileTransaction): string {
   const esc = (s: string) => s.replace(/;/g, ",").replace(/\n/g, " ");
   return [
-    dateStr,
+    csvDate(t.date),
     t.amount.toFixed(2),
     esc(t.title),
     esc(t.type),
-    "settled",
+    t.status,
     esc(t.transactionId),
   ].join(";");
 }
 
-function parsePayment(p: Payment): SwileTransaction | null {
-  if (!p.transaction_number || p.declined_at) return null;
+/** Legacy type names, kept so the finance app's mapping still applies */
+function operationType(type: string | undefined): string {
+  if (type === "Operations::Merchant") return "PAYMENT";
+  if (type === "Operations::Emission") return "MEAL_VOUCHER_CREDIT";
+  return (type ?? "OPERATION").replace(/^Operations::/, "").toUpperCase();
+}
 
-  const amount = Number(p.amount?.value ?? NaN);
-  if (Number.isNaN(amount) || amount === 0) return null;
+function parseOperation(
+  op: Operation,
+  walletId: string
+): SwileTransaction | null {
+  if (!op.id || !op.date) return null;
 
-  const type = p.type ?? "PAYMENT";
+  const txs = op.transactions ?? [];
+  const statuses = txs.map((t) => (t.status ?? "").toUpperCase());
+  if (statuses.some((s) => /DECLIN|CANCEL|FAIL|REJECT/.test(s))) return null;
+
+  const onWallet = txs.filter((t) => t.wallet?.uuid === walletId);
+  const cents = onWallet.length
+    ? onWallet.reduce((sum, t) => sum + Number(t.amount?.value ?? 0), 0)
+    : Number(op.amount?.value ?? NaN);
+  if (Number.isNaN(cents) || cents === 0) return null;
+
+  const type = operationType(op.type);
   return {
-    date: p.executed_at ?? p.created_at ?? "",
-    amount,
-    title: p.name ?? type,
+    date: op.date,
+    amount: cents / 100,
+    title: op.name ?? type,
     type,
-    transactionId: p.transaction_number,
+    status:
+      statuses.length && statuses.every((s) => s === "AUTHORIZED")
+        ? "pending"
+        : "settled",
+    transactionId: op.id,
   };
 }
 
-/** Fetches the full payments history, newest → oldest. */
+/** Fetches the full meal-voucher history, newest → oldest. */
 export async function fetchAllTransactions(
-  token: string
+  token: string,
+  walletId: string
 ): Promise<SwileTransaction[]> {
   const transactions: SwileTransaction[] = [];
   const seen = new Set<string>();
-  // Start from tomorrow so today's transactions are included
-  let before = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+  let before: string | null = null;
 
   for (let page = 0; page < MAX_PAGES; page++) {
-    const url = new URL(ENDPOINTS.paymentsHistory);
+    const url = new URL(ENDPOINTS.walletOperations);
+    url.searchParams.set("wallet_id", walletId);
     url.searchParams.set("per", String(HISTORY_PAGE_SIZE));
-    url.searchParams.set("before", before);
+    if (before) url.searchParams.set("before", before);
 
-    const res = await fetch(url, { headers: apiHeaders(token) });
+    const res = await fetch(url, {
+      headers: {
+        ...apiHeaders(token),
+        "X-API-Version": "0",
+        "Accept-Language": "fr-FR",
+      },
+    });
     if (!res.ok) {
       throw new Error(
-        `payments_history failed (${res.status}): ${await res.text()}`
+        `list-wallet-operations failed (${res.status}): ${await res.text()}`
       );
     }
-    const json = (await res.json()) as { payments_history?: Payment[] };
-    const payments = json.payments_history ?? [];
-    if (payments.length === 0) break;
+    const json = (await res.json()) as OperationsPage;
 
-    let oldestCursor = before;
-    for (const p of payments) {
-      if (p.refunding_transaction) {
-        const refund = parsePayment(p.refunding_transaction);
-        if (refund && !seen.has(refund.transactionId)) {
-          seen.add(refund.transactionId);
-          transactions.push(refund);
-        }
-      }
-      const t = parsePayment(p);
+    for (const op of json.items ?? []) {
+      const t = parseOperation(op, walletId);
       if (t && !seen.has(t.transactionId)) {
         seen.add(t.transactionId);
         transactions.push(t);
       }
-
-      const cursor = p.executed_at ?? p.created_at;
-      if (cursor && cursor < oldestCursor) oldestCursor = cursor;
     }
 
-    if (oldestCursor === before) break; // cursor didn't advance — stop
-    before = oldestCursor;
-    if (payments.length < HISTORY_PAGE_SIZE) break;
+    if (!json.hasMore || !json.nextCursor || json.nextCursor === before) break;
+    before = json.nextCursor;
   }
 
   return transactions;
+}
+
+/**
+ * Settled rows of the existing CSV keyed by "date;amount", in file order
+ * (newest first, like the API) so repeated same-day amounts pair up.
+ */
+function existingRows(): Map<string, string[]> {
+  const rows = new Map<string, string[]>();
+  const file = getLatestTransactionsFile(BANK_IDS.SWILE, ACCOUNT_NAME);
+  if (!file) return rows;
+
+  const lines = fs.readFileSync(file.filePath, "utf-8").split("\n").slice(1);
+  for (const raw of lines) {
+    const line = raw.trim();
+    const cols = line.split(";");
+    if (cols.length < 6 || cols[4] !== "settled") continue;
+    const key = `${cols[0]};${cols[1]}`;
+    rows.set(key, [...(rows.get(key) ?? []), line]);
+  }
+  return rows;
 }
 
 export interface TransactionResult {
@@ -141,18 +209,31 @@ export interface TransactionResult {
 export async function extractTransactions(
   token: string
 ): Promise<TransactionResult[]> {
-  const items = await fetchAllTransactions(token);
+  const wallet = (await fetchWallets(token)).find(
+    (w) => w.type === "meal_voucher"
+  );
+  if (!wallet?.id) throw new Error("No meal-voucher wallet on the account");
+
+  const items = await fetchAllTransactions(token, wallet.id);
   if (items.length === 0) return [];
 
   console.log(`Found ${items.length} transaction(s)`);
 
-  const csvLines = [CSV_HEADER, ...items.map(toCsvLine)];
+  const known = existingRows();
+  const csvLines = [
+    CSV_HEADER,
+    ...items.map((t) => {
+      if (t.status !== "settled") return toCsvLine(t);
+      const key = `${csvDate(t.date)};${t.amount.toFixed(2)}`;
+      return known.get(key)?.shift() ?? toCsvLine(t);
+    }),
+  ];
   const oldest = items[items.length - 1];
   const startDate = new Date(oldest.date).toISOString().split("T")[0];
 
   return [
     {
-      accountName: "Meal vouchers",
+      accountName: ACCOUNT_NAME,
       csvContent: csvLines.join("\n"),
       startDate,
     },
