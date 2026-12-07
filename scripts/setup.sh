@@ -8,7 +8,7 @@
 # - Node.js dependencies
 # - Playwright browsers
 #
-# Usage: npm run setup
+# Usage: pnpm run setup
 # =============================================================================
 
 set -e  # Exit on error
@@ -22,7 +22,7 @@ echo ""
 # -----------------------------------------------------------------------------
 
 echo "📦 Installing Node.js dependencies..."
-npm install
+pnpm install
 echo "✓ Node.js dependencies installed"
 echo ""
 
@@ -31,7 +31,7 @@ echo ""
 # -----------------------------------------------------------------------------
 
 echo "🌐 Installing Playwright browsers..."
-npx playwright install chromium
+pnpm exec playwright install chromium
 echo "✓ Playwright browsers installed"
 echo ""
 
@@ -71,7 +71,7 @@ echo "================================"
 echo ""
 echo "Next steps:"
 echo "  1. Edit .env with your bank credentials"
-echo "  2. Run: npm run ce:balances     # Get Caisse d'Épargne balances"
-echo "  3. Run: npm run ce:transactions # Download transaction history"
+echo "  2. Run: pnpm ce:balances     # Get Caisse d'Épargne balances"
+echo "  3. Run: pnpm ce:transactions # Download transaction history"
 echo ""
 echo "For more information, see README.md"
