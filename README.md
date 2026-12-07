@@ -43,7 +43,7 @@ Swile is a **pure-API** connector (no browser): it uses the Swile web-app
 OAuth password grant. The first run on a machine triggers an email
 verification code; after that, device-trust headers and a refresh token
 are cached in `data/.browser/swile-auth.json`, so later runs are fully
-non-interactive. Run with `npm run swile:all`.
+non-interactive. Run with `pnpm swile:all`.
 
 ## Prerequisites
 
@@ -58,7 +58,7 @@ git clone https://github.com/fabrahaingo/cashcrawler.git
 cd cashcrawler
 
 # Run the setup script (installs everything)
-npm run setup
+pnpm run setup
 ```
 
 The setup script will:
@@ -85,13 +85,13 @@ UAF_PASSWORD=your_password
 
 ```bash
 # Get account balances
-npm run ce:balances
+pnpm ce:balances
 
 # Download transaction history (up to 792 days for Caisse d'Épargne)
-npm run ce:transactions
+pnpm ce:transactions
 
 # UAF Life balances
-npm run uaf:balances
+pnpm uaf:balances
 ```
 
 ## Data Storage
@@ -219,14 +219,14 @@ export const BANK_IDS = {
 } as const;
 ```
 
-### 4. Add npm scripts
+### 4. Add package.json scripts
 
 In `package.json`:
 
 ```json
 {
   "scripts": {
-    "mybank:balances": "NODE_NO_WARNINGS=1 npx tsx ./src/connectors/my-bank/index.ts"
+    "mybank:balances": "NODE_NO_WARNINGS=1 tsx ./src/connectors/my-bank/index.ts"
   }
 }
 ```
